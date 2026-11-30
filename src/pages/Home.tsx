@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Play, Search, RefreshCw, Star, Clapperboard } from "lucide-react";
+import { Play, Search, RefreshCw, Star, Clapperboard, Tv } from "lucide-react";
 import { getCatalog, type CatalogItem } from "../services/catalog";
 import MediaRow from "../components/MediaRow";
 

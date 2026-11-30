@@ -1,17 +1,16 @@
 /**
- * stream.ts — Movieku stream resolver (Generic Provider Engine)
+ * stream.ts — Movieku stream resolver
  *
- * - Load semua provider dari manifest.json secara dinamis
- * - Provider dijalankan PARALLEL (Promise.allSettled)
- * - Tiap provider punya timeout sendiri
- * - providerContext.axios lewat /api/proxy → bebas CORS
- * - Cheerio di-inject via window.__cheerio
+ * Provider script-nya CommonJS (exports.getStream = ...).
+ * Browser tidak bisa import() CommonJS langsung.
+ * Solusi: fetch teks script → eval dengan wrapper yang inject `exports` object.
+ * Semua request provider lewat /api/proxy (Cloudflare Function) → bebas CORS.
  */
 
 export interface PlaybackSource {
   label: string;
   url: string;
-  type: "hls" | "mp4" | "webm" | "mkv" | "torrent";
+  type: "hls" | "mp4" | "webm" | "mkv";
   quality?: string;
   headers?: Record<string, string>;
 }
@@ -23,17 +22,16 @@ function proxyUrl(url: string, referer?: string): string {
   return p;
 }
 
-// ─── Deteksi tipe media dari URL ──────────────────────────────────────────────
+// ─── Deteksi tipe media ───────────────────────────────────────────────────────
 function detectType(url: string, hint?: string): PlaybackSource["type"] {
   const u = (url || "").toLowerCase();
   if (u.includes(".m3u8") || hint === "hls" || hint === "m3u8") return "hls";
   if (u.includes(".webm") || hint === "webm") return "webm";
   if (u.includes(".mkv")  || hint === "mkv")  return "mkv";
-  if (u.startsWith("magnet:") || hint === "torrent") return "torrent";
   return "mp4";
 }
 
-// ─── axios-compat — semua request lewat proxy ─────────────────────────────────
+// ─── axios-compat — semua request lewat /api/proxy ───────────────────────────
 function makeAxios(signal?: AbortSignal) {
   async function doFetch(
     url: string,
@@ -49,13 +47,13 @@ function makeAxios(signal?: AbortSignal) {
     const text = await res.text();
     let data: unknown = text;
     try { data = JSON.parse(text); } catch { /* biarkan text */ }
-    return { data, status: res.status, headers: res.headers };
+    return { data, status: res.status };
   }
 
   return Object.assign(
     (urlOrCfg: string | { url?: string; headers?: Record<string, string> }) =>
       doFetch(
-        typeof urlOrCfg === "string" ? urlOrCfg : urlOrCfg.url || "",
+        typeof urlOrCfg === "string" ? urlOrCfg : (urlOrCfg.url || ""),
         typeof urlOrCfg === "object" ? urlOrCfg : {}
       ),
     {
@@ -67,12 +65,12 @@ function makeAxios(signal?: AbortSignal) {
   );
 }
 
-// ─── providerContext (sama seperti yang PoeFilm inject) ───────────────────────
+// ─── providerContext (sama persis yang PoeFilm inject ke provider) ────────────
 function makeProviderContext(signal?: AbortSignal) {
   return {
     axios: makeAxios(signal),
     Aes: null,
-    cheerio: (typeof window !== "undefined" ? (window as unknown as Record<string, unknown>).__cheerio : undefined),
+    cheerio: (typeof window !== "undefined" ? (window as Record<string, unknown>).__cheerio : undefined),
     openWebView: undefined as undefined,
     commonHeaders: {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -80,6 +78,39 @@ function makeProviderContext(signal?: AbortSignal) {
       "Accept-Language": "en-US,en;q=0.9",
     },
   };
+}
+
+// ─── Load & eval CommonJS provider script ─────────────────────────────────────
+// Provider file pakai `exports.getStream = ...` (CommonJS)
+// Browser tidak bisa import() langsung — kita fetch teks lalu eval dengan wrapper
+const _scriptCache = new Map<string, { getStream: Function }>();
+
+async function loadProviderScript(providerValue: string): Promise<{ getStream: Function } | null> {
+  if (_scriptCache.has(providerValue)) return _scriptCache.get(providerValue)!;
+
+  try {
+    const res = await fetch(`/providers/dist/${providerValue}/stream.js`);
+    if (!res.ok) return null;
+    const code = await res.text();
+
+    // Bungkus CommonJS dalam function yang inject `exports` dan `module`
+    // eslint-disable-next-line no-new-func
+    const factory = new Function("exports", "module", "require", "process", code);
+    const exports: Record<string, unknown> = {};
+    const mod = { exports };
+    // inject process stub agar provider yang pakai process.env tidak crash
+    const processStub = { env: {} };
+    factory(exports, mod, () => ({}), processStub);
+
+    const result = (mod.exports as Record<string, unknown>);
+    if (typeof result.getStream !== "function") return null;
+
+    _scriptCache.set(providerValue, result as { getStream: Function });
+    return result as { getStream: Function };
+  } catch (e) {
+    console.warn(`[loadProvider] ${providerValue} gagal load:`, e);
+    return null;
+  }
 }
 
 // ─── Normalize output provider ke PlaybackSource[] ───────────────────────────
@@ -94,7 +125,7 @@ function normalize(
 ): PlaybackSource[] {
   return raw.flatMap(s => {
     const url = s.link || s.url || "";
-    if (!url) return [];
+    if (!url || url.startsWith("magnet:")) return []; // skip torrent
     const qualityMatch = (s.name || s.server || "").match(/(\d{3,4})p/);
     const quality = qualityMatch ? qualityMatch[1] + "p" : (s.quality || "");
     const qualitySuffix = quality ? " · " + quality : "";
@@ -111,25 +142,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-// ─── Build link payload (format yang dipakai semua provider Poefilm) ──────────
-function buildLink(
-  imdbId: string,
-  tmdbId: string,
-  type: "movie" | "series",
-  season?: string,
-  episode?: string,
-  title?: string,
-): string {
-  return JSON.stringify({
-    imdbId,
-    tmdbId: tmdbId || "",
-    type,
-    season: season || "",
-    episode: episode || "",
-    title: title || "",
-  });
-}
-
 // ─── TMDB lookup ──────────────────────────────────────────────────────────────
 const _tmdbCache: Record<string, string> = {};
 
@@ -143,7 +155,7 @@ async function getTmdbId(imdbId: string, type: "movie" | "series", signal?: Abor
     if (!res.ok) return "";
     const data = await res.json() as {
       movie_results?: Array<{ id: number }>;
-      tv_results?:    Array<{ id: number }>;
+      tv_results?: Array<{ id: number }>;
     };
     const results = type === "series" ? data.tv_results : data.movie_results;
     const id = String(results?.[0]?.id || "");
@@ -152,7 +164,16 @@ async function getTmdbId(imdbId: string, type: "movie" | "series", signal?: Abor
   } catch { return ""; }
 }
 
-// ─── Jalankan satu provider dari dist/ secara dinamis ────────────────────────
+// ─── Build link payload (format yang dipakai semua provider) ─────────────────
+function buildLink(
+  imdbId: string, tmdbId: string,
+  type: "movie" | "series",
+  season?: string, episode?: string,
+): string {
+  return JSON.stringify({ imdbId, tmdbId: tmdbId || "", type, season: season || "", episode: episode || "" });
+}
+
+// ─── Jalankan satu provider ───────────────────────────────────────────────────
 async function runProvider(
   providerValue: string,
   displayName: string,
@@ -160,30 +181,28 @@ async function runProvider(
   type: "movie" | "series",
   signal?: AbortSignal,
 ): Promise<PlaybackSource[]> {
-  try {
-    const mod = await import(/* @vite-ignore */ `/providers/dist/${providerValue}/stream.js`);
-    if (typeof mod.getStream !== "function") return [];
+  const mod = await loadProviderScript(providerValue);
+  if (!mod) return [];
 
+  try {
     const raw = await mod.getStream({
       link,
       type,
       signal,
       providerContext: makeProviderContext(signal),
     });
-
     if (!Array.isArray(raw)) return [];
     return normalize(raw, displayName);
   } catch (e) {
-    console.warn(`[${displayName}] gagal:`, e);
+    console.warn(`[${displayName}] getStream gagal:`, e);
     return [];
   }
 }
 
-// ─── Load manifest provider ───────────────────────────────────────────────────
+// ─── Manifest ────────────────────────────────────────────────────────────────
 interface ProviderManifest {
   display_name: string;
   value: string;
-  type: string;
   disabled: boolean;
 }
 
@@ -193,12 +212,9 @@ async function getManifest(): Promise<ProviderManifest[]> {
   if (_manifestCache) return _manifestCache;
   try {
     const res = await fetch("/providers/manifest.json", { cache: "no-cache" });
-    if (!res.ok) throw new Error(`manifest HTTP ${res.status}`);
     _manifestCache = await res.json() as ProviderManifest[];
     return _manifestCache;
-  } catch {
-    return [];
-  }
+  } catch { return []; }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -212,52 +228,41 @@ export async function getPlaybackSources(
   episode?: string,
 ): Promise<PlaybackSource[]> {
 
-  const PROVIDER_TIMEOUT = 20_000;
+  const TIMEOUT = 25_000;
 
-  // Load manifest + tmdbId paralel
   const [manifest, tmdbId] = await Promise.all([
     getManifest(),
     getTmdbId(imdbId, type, signal).catch(() => ""),
   ]);
 
   const link = buildLink(imdbId, tmdbId, type, season, episode);
+  const active = manifest.filter(p => !p.disabled);
 
-  // Filter: hanya yang enabled dan punya stream.js
-  const activeProviders = manifest.filter(p => !p.disabled);
+  if (active.length === 0) throw new Error("Tidak ada provider yang aktif.");
 
-  if (activeProviders.length === 0) {
-    throw new Error("Tidak ada provider yang aktif.");
-  }
-
-  // Jalankan semua provider PARALEL
+  // Jalankan semua provider paralel — race ke yang pertama berhasil
   const results = await Promise.allSettled(
-    activeProviders.map(p =>
-      withTimeout(
-        runProvider(p.value, p.display_name, link, type, signal),
-        PROVIDER_TIMEOUT
-      ).catch(() => [] as PlaybackSource[])
+    active.map(p =>
+      withTimeout(runProvider(p.value, p.display_name, link, type, signal), TIMEOUT)
+        .catch(() => [] as PlaybackSource[])
     )
   );
 
-  // Kumpulkan semua hasil — provider pertama yang berhasil di depan
   const all: PlaybackSource[] = [];
-  for (const result of results) {
-    if (result.status === "fulfilled" && result.value.length > 0) {
-      all.push(...result.value);
-    }
+  for (const r of results) {
+    if (r.status === "fulfilled") all.push(...r.value);
   }
 
-  // Deduplikasi berdasarkan URL — skip magnet/torrent (tidak bisa diplay di browser)
+  // Deduplikasi URL
   const seen = new Set<string>();
   const unique = all.filter(s => {
-    if (s.type === "torrent") return false; // skip magnet links
     if (seen.has(s.url)) return false;
     seen.add(s.url);
     return true;
   });
 
   if (unique.length === 0) {
-    throw new Error("Sumber tontonan tidak tersedia saat ini. Coba provider lain atau judul lain.");
+    throw new Error("Semua provider tidak menemukan sumber. Coba judul lain.");
   }
 
   return unique;
